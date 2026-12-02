@@ -6,7 +6,7 @@ How PulseBoard runs in production, and how to update or fix it. No secrets in th
 
 | Part | Where it runs | Notes |
 |---|---|---|
-| Frontend (`web/`) | Vercel | Root dir `web`. `web/vercel.json` rewrites all paths to `index.html` so routes work on refresh |
+| Frontend (`web/`) | Cloudflare Pages | Project `pulseboard-api`, root dir `web`, build `npm run build`, output `dist`. Pages serves `index.html` for unknown paths, so routes work on refresh with no config file |
 | API (`src/server.js`) | AWS EC2 t3.micro, Ubuntu, `ap-southeast-2` (Sydney) | Run by PM2 as `api` |
 | Worker (`src/worker.js`) | Same EC2 instance | Run by PM2 as `worker` |
 | HTTPS / reverse proxy | Caddy on the same instance | Proxies `https://pulseboard-aryan.duckdns.org` to `localhost:3000`, gets certificates automatically |
@@ -15,12 +15,12 @@ How PulseBoard runs in production, and how to update or fix it. No secrets in th
 | Hostname | DuckDNS `pulseboard-aryan.duckdns.org` | Points to the Elastic IP |
 | Fixed IP | AWS Elastic IP `16.178.0.161` | Must stay attached to the instance |
 
-Frontend: https://pulseboard-api.vercel.app
+Frontend: https://pulseboard-api.pages.dev
 API health: https://pulseboard-aryan.duckdns.org/health
 
 ## Why it is built this way
 
-- **Vercel is HTTPS**, and browsers block an HTTPS page from calling an HTTP API. The API therefore needs HTTPS too, which needs a hostname. Caddy gets the certificate for the DuckDNS name.
+- **The frontend is HTTPS**, and browsers block an HTTPS page from calling an HTTP API. The API therefore needs HTTPS too, which needs a hostname. Caddy gets the certificate for the DuckDNS name.
 - **No Docker.** PM2 runs the Node processes directly. It restarts them if they crash and on reboot.
 - **API and worker both start from `~/pulseboard-api`.** Uploads are saved to the relative `uploads/` folder, so both must share the same working directory.
 - **tsx is a devDependency**, so the server uses a full `npm ci` and runs `npx tsx ...`.
@@ -36,15 +36,16 @@ Set in `~/pulseboard-api/.env` on the server:
 | `DATABASE_URL` | Neon connection string (keep `?sslmode=require`) |
 | `REDIS_URL` | `redis://default:<password>@<host>:<port>` from Redis Cloud |
 | `JWT_SECRET` | Random secret, made with `openssl rand -base64 32` |
-| `CORS_ORIGIN` | `https://pulseboard-api.vercel.app` (no trailing `/`) |
+| `CORS_ORIGIN` | `https://pulseboard-api.pages.dev` (no trailing `/`). Comma-separate to allow more than one frontend origin |
 
-Set in Vercel (Project → Settings → Environment Variables):
+Set in Cloudflare (Workers & Pages → `pulseboard-api` → Settings → Variables and Secrets):
 
 | Name | Value |
 |---|---|
 | `VITE_API_BASE_URL` | `https://pulseboard-aryan.duckdns.org/api/v1` |
+| `NODE_VERSION` | `22` |
 
-After changing a Vercel variable, redeploy. After changing the server `.env`, run `pm2 restart all --update-env`.
+`VITE_API_BASE_URL` is baked into the JS at build time, so after changing a Pages variable, redeploy (Deployments → latest → Retry deployment). After changing the server `.env`, run `pm2 restart all --update-env`.
 
 ## Caddy config
 
@@ -58,9 +59,19 @@ pulseboard-aryan.duckdns.org {
 
 Apply changes with `sudo systemctl restart caddy`. WebSockets (Socket.IO) work through it without extra settings.
 
+## Moving the frontend off Vercel (in progress)
+
+The frontend used to be on Vercel (`https://pulseboard-api.vercel.app`). While both sites run, the server allows both origins.
+
+1. [x] Create the Cloudflare Pages project and check `/login` refreshes and the build uses the DuckDNS API URL.
+2. [ ] Deploy the backend that accepts a comma-separated `CORS_ORIGIN`.
+3. [ ] On the server: `CORS_ORIGIN=https://pulseboard-api.vercel.app,https://pulseboard-api.pages.dev`, then `pm2 restart all --update-env`.
+4. [ ] On the Pages site: log in, create a task, watch a live update arrive, upload and download a file.
+5. [ ] On the server: `CORS_ORIGIN=https://pulseboard-api.pages.dev`, then restart. Delete (or disconnect Git from) the Vercel project, delete `web/vercel.json`, and remove this section.
+
 ## Updating the app
 
-Frontend: push to `main`. Vercel redeploys automatically.
+Frontend: push to `main`. Cloudflare Pages rebuilds and deploys automatically. Pushes to other branches get preview URLs (`<hash>.pulseboard-api.pages.dev`), which can't call the API unless listed in `CORS_ORIGIN`.
 
 Backend: push to `main`. GitHub Actions runs the tests and then deploys (see [Automatic deploys](#automatic-deploys-github-actions--ssm)). Watch it in the repo's **Actions** tab.
 
@@ -167,7 +178,7 @@ GitHub repo → Settings → Secrets and variables → Actions:
    pm2 startup   # run the sudo line it prints, then pm2 save again
    ```
 8. Write the Caddyfile above and restart Caddy.
-9. Deploy `web/` on Vercel with the variable above, then set `CORS_ORIGIN` on the server.
+9. In Cloudflare, Workers & Pages → Create application → "Looking to deploy Pages?" → Import an existing Git repository. Root dir `web`, build `npm run build`, output `dist`, variables above. Then set `CORS_ORIGIN` on the server to the `*.pages.dev` URL.
 
 ## Everyday commands (on the server)
 
@@ -220,8 +231,9 @@ Planned: move to object storage (S3 or Cloudflare R2). That means changing `src/
 | Problem | Likely cause and fix |
 |---|---|
 | SSH hangs or "Operation timed out" | Your home IP changed and the security group SSH rule no longer matches. Edit the rule (use `103.83.146.0/24` or "My IP"). |
-| Browser shows a CORS error | `CORS_ORIGIN` does not match the Vercel URL exactly (no trailing `/`). Fix `.env`, then `pm2 restart all --update-env`. |
-| Vercel page shows 404 on refresh | `web/vercel.json` missing from the deploy. |
+| Browser shows a CORS error | `CORS_ORIGIN` does not list the frontend URL exactly (no trailing `/`). Fix `.env`, then `pm2 restart all --update-env`. Check with `curl -sI -H "Origin: https://pulseboard-api.pages.dev" https://pulseboard-aryan.duckdns.org/health \| grep -i access-control`. |
+| Page shows 404 on refresh | A `404.html` got into the build (e.g. `web/public/404.html`). Pages only falls back to `index.html` when there is no top-level `404.html`. |
+| Frontend calls `localhost:3000` | `VITE_API_BASE_URL` was missing at build time. Set it in Pages, then retry the deployment. |
 | `/health` returns 503 or a failed check | Run `pm2 logs api`. Check `DATABASE_URL` and `REDIS_URL`. Neon may be waking from sleep, so retry. |
 | Uploads stay "processing" | Worker is not running. `pm2 status`, then `pm2 logs worker`. |
 | `npm ci` shows "Killed" | Out of memory. Check swap with `free -h`. |
