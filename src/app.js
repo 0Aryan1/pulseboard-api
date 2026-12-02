@@ -6,6 +6,7 @@ import rateLimit from "express-rate-limit";
 import pinoHttp from "pino-http";
 import logger from "./logger.js";
 import { sendSuccess, sendError } from "./utils/response.js";
+import { parseCorsOrigins } from "./utils/corsOrigins.js";
 import prisma from "./prisma.js";
 import redis from "./redis.js";
 import projectRoutes from "./routes/projects.routes.js";
@@ -22,7 +23,7 @@ app.use(helmet());
 
 // The web client sends the JWT in an Authorization header, so credentials are not needed.
 app.use(cors({
-    origin: process.env.CORS_ORIGIN || "http://localhost:5173",
+    origin: parseCorsOrigins(process.env.CORS_ORIGIN),
     exposedHeaders: ["Content-Disposition"]
 }));
 
